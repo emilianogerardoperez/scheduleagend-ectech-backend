@@ -1,6 +1,7 @@
 
 const express = require("express");
 const cors = require("cors");
+const helmet = require("helmet");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 require("dotenv").config();
@@ -11,12 +12,71 @@ const authMiddleware = require("./middlewares/authMiddleware");
 const roleMiddleware = require("./middlewares/roleMiddleware");
 
 const app = express();
-app.use("/uploads", express.static(path.join(__dirname, "uploads")));
-app.use(cors());
-app.use(express.json());
 
-const PORT = process.env.PORT || 4000;
-const JWT_SECRET = process.env.JWT_SECRET || "supersecretkey";
+const APPOINTMENT_ALLOWED_STATUSES = [
+  "scheduled",
+  "waiting",
+  "cancelled",
+  "completed",
+  "no_show",
+];
+const APPOINTMENT_BLOCKING_STATUSES = ["scheduled", "waiting"];
+
+const PORT = process.env.PORT || 4001;
+const NODE_ENV = process.env.NODE_ENV || "development";
+const JWT_SECRET = process.env.JWT_SECRET;
+const allowedOrigins = [
+  process.env.FRONTEND_URL,
+  ...(process.env.CORS_ORIGINS || "").split(","),
+]
+  .map((origin) => origin && origin.trim())
+  .filter(Boolean);
+const isDevelopment = NODE_ENV !== "production";
+const localOriginPattern =
+  /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(1[6-9]|2\d|3[01])(?:\.\d{1,3}){2})(?::\d+)?$/;
+
+function isOriginAllowed(origin) {
+  if (!origin || allowedOrigins.length === 0 || allowedOrigins.includes(origin)) {
+    return true;
+  }
+
+  return isDevelopment && localOriginPattern.test(origin);
+}
+
+if (NODE_ENV === "production" && !JWT_SECRET) {
+  throw new Error("JWT_SECRET es obligatorio en producción");
+}
+
+app.set("trust proxy", 1);
+app.use(
+  helmet({
+    crossOriginResourcePolicy: false,
+  })
+);
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (isOriginAllowed(origin)) {
+        return callback(null, true);
+      }
+
+      return callback(new Error("Origen no permitido por CORS"));
+    },
+    credentials: true,
+  })
+);
+app.use(express.json({ limit: "2mb" }));
+app.use("/uploads", express.static(path.join(__dirname, "uploads")));
+
+app.get("/health", async (req, res) => {
+  try {
+    await db.query("SELECT 1");
+    res.json({ status: "ok", environment: NODE_ENV });
+  } catch (error) {
+    res.status(503).json({ status: "error", message: "DB no disponible" });
+  }
+});
+
 async function getShiftStatusIdByName(name) {
   const [rows] = await db.query(
     "SELECT id FROM shift_status WHERE name = ? LIMIT 1",
@@ -29,6 +89,93 @@ async function getShiftStatusIdByName(name) {
 
   return rows[0].id;
 }
+
+async function getShiftStatusIdsByNames(names) {
+  const placeholders = names.map(() => "?").join(", ");
+  const [rows] = await db.query(
+    `SELECT id, name FROM shift_status WHERE name IN (${placeholders})`,
+    names
+  );
+  const idsByName = new Map(rows.map((row) => [row.name, row.id]));
+  const missingStatuses = names.filter((name) => !idsByName.has(name));
+
+  if (missingStatuses.length) {
+    throw new Error(
+      `Estados de turno no encontrados: ${missingStatuses.join(", ")}`
+    );
+  }
+
+  return names.map((name) => idsByName.get(name));
+}
+
+function getSqlPlaceholders(values) {
+  return values.map(() => "?").join(", ");
+}
+
+async function writeAuditLog(
+  executor,
+  { clinicId, userId, module, action, recordId, oldData = null, newData = null, req }
+) {
+  await executor.query(
+    `
+    INSERT INTO audit_logs (
+      clinic_id,
+      user_id,
+      module,
+      action,
+      record_id,
+      old_data,
+      new_data,
+      ip_address,
+      user_agent
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `,
+    [
+      clinicId,
+      userId,
+      module,
+      action,
+      String(recordId),
+      oldData ? JSON.stringify(oldData) : null,
+      newData ? JSON.stringify(newData) : null,
+      req.ip || null,
+      req.headers["user-agent"] || null,
+    ]
+  );
+}
+
+async function getAppointmentSnapshot(executor, appointmentId, clinicId) {
+  const [rows] = await executor.query(
+    `
+    SELECT
+      id,
+      clinic_id,
+      patient_id,
+      doctor_id,
+      consultory_id,
+      start_datetime,
+      end_datetime,
+      status_id,
+      is_overbook,
+      reason,
+      notes,
+      created_by,
+      updated_by,
+      cancelled_by,
+      cancelled_at,
+      created_at,
+      updated_at
+    FROM appointments
+    WHERE id = ? AND clinic_id = ?
+    LIMIT 1
+    `,
+    [appointmentId, clinicId]
+  );
+
+  return rows[0] || null;
+}
+
 function isValidTimeString(value) {
   return /^([01]\d|2[0-3]):([0-5]\d)(:([0-5]\d))?$/.test(value);
 }
@@ -487,7 +634,12 @@ app.get(
   authMiddleware,
   roleMiddleware(["admin"]),
   async (req, res) => {
+    let connection;
+
     try {
+      connection = await db.getConnection();
+      await connection.beginTransaction();
+
       const clinicId = req.user.clinicId;
 
       const [users] = await db.query(
@@ -1932,14 +2084,18 @@ app.get(
           a.is_overbook,
           a.reason,
           a.notes,
+          a.created_by,
+          a.created_at,
           p.first_name,
           p.last_name,
           CONCAT(p.first_name, ' ', p.last_name) AS patient_name,
           u.name AS doctor_name,
+          creator.name AS created_by_name,
           c.name AS consultory_name
         FROM appointments a
         INNER JOIN patients p ON p.id = a.patient_id
         INNER JOIN users u ON u.id = a.doctor_id
+        LEFT JOIN users creator ON creator.id = a.created_by
         INNER JOIN shift_status ss ON ss.id = a.status_id
         LEFT JOIN consultories c ON c.id = a.consultory_id
         WHERE a.clinic_id = ?
@@ -2025,24 +2181,44 @@ app.post(
       });
     }
 
+    let connection;
+
     try {
+      connection = await db.getConnection();
+      await connection.beginTransaction();
+
       const clinicId = req.user.clinicId;
       const userId = req.user.userId;
 
-      const [statusRows] = await db.query(
+      const [statusRows] = await connection.query(
         "SELECT id FROM shift_status WHERE name = ? LIMIT 1",
         ["scheduled"]
       );
 
       if (!statusRows.length) {
+        await connection.rollback();
         return res.status(500).json({
           message: "No existe el estado inicial 'scheduled' en shift_status",
         });
       }
 
       const statusId = statusRows[0].id;
+      const [blockingStatusRows] = await connection.query(
+        `SELECT id, name FROM shift_status WHERE name IN (${getSqlPlaceholders(
+          APPOINTMENT_BLOCKING_STATUSES
+        )})`,
+        APPOINTMENT_BLOCKING_STATUSES
+      );
+      const blockingStatusIds = blockingStatusRows.map((row) => row.id);
 
-      const [patientRows] = await db.query(
+      if (blockingStatusIds.length !== APPOINTMENT_BLOCKING_STATUSES.length) {
+        await connection.rollback();
+        return res.status(500).json({
+          message: "No existen todos los estados de agenda requeridos",
+        });
+      }
+
+      const [patientRows] = await connection.query(
         `
         SELECT id
         FROM patients
@@ -2053,12 +2229,13 @@ app.post(
       );
 
       if (!patientRows.length) {
+        await connection.rollback();
         return res.status(404).json({
           message: "Paciente no encontrado",
         });
       }
 
-      const [doctorRows] = await db.query(
+      const [doctorRows] = await connection.query(
         `
         SELECT u.id
         FROM users u
@@ -2070,36 +2247,44 @@ app.post(
       );
 
       if (!doctorRows.length) {
+        await connection.rollback();
         return res.status(404).json({
           message: "Doctor no encontrado",
         });
       }
 
       if (!is_overbook) {
-        const [overlaps] = await db.query(
+        const [overlaps] = await connection.query(
           `
           SELECT id
           FROM appointments
           WHERE clinic_id = ?
             AND doctor_id = ?
-            AND status_id = ?
+            AND status_id IN (${getSqlPlaceholders(blockingStatusIds)})
             AND (
               start_datetime < ?
               AND end_datetime > ?
             )
           LIMIT 1
           `,
-          [clinicId, doctor_id, statusId, end_datetime, start_datetime]
+          [
+            clinicId,
+            doctor_id,
+            ...blockingStatusIds,
+            end_datetime,
+            start_datetime,
+          ]
         );
 
         if (overlaps.length) {
+          await connection.rollback();
           return res.status(400).json({
             message: "Ya existe un turno en ese horario para el doctor",
           });
         }
       }
 
-      const [result] = await db.query(
+      const [result] = await connection.query(
         `
         INSERT INTO appointments (
           clinic_id,
@@ -2131,16 +2316,37 @@ app.post(
         ]
       );
 
+      const newAppointment = await getAppointmentSnapshot(
+        connection,
+        result.insertId,
+        clinicId
+      );
+
+      await writeAuditLog(connection, {
+        clinicId,
+        userId,
+        module: "appointments",
+        action: "create",
+        recordId: result.insertId,
+        newData: newAppointment,
+        req,
+      });
+
+      await connection.commit();
+
       res.status(201).json({
         message: "Turno creado correctamente",
         id: result.insertId,
       });
     } catch (error) {
+      if (connection) await connection.rollback();
       console.error("ERROR POST /appointments =>", error);
       res.status(500).json({
         message: "Error creando turno",
         error: error.message,
       });
+    } finally {
+      if (connection) connection.release();
     }
   }
 );
@@ -2167,13 +2373,44 @@ app.put(
       });
     }
 
+    let connection;
+
     try {
+      connection = await db.getConnection();
+      await connection.beginTransaction();
+
       const clinicId = req.user.clinicId;
       const userId = req.user.userId;
       const appointmentId = req.params.id;
-      const scheduledStatusId = await getShiftStatusIdByName("scheduled");
+      const [blockingStatusRows] = await connection.query(
+        `SELECT id, name FROM shift_status WHERE name IN (${getSqlPlaceholders(
+          APPOINTMENT_BLOCKING_STATUSES
+        )})`,
+        APPOINTMENT_BLOCKING_STATUSES
+      );
+      const blockingStatusIds = blockingStatusRows.map((row) => row.id);
 
-      const [existingRows] = await db.query(
+      if (blockingStatusIds.length !== APPOINTMENT_BLOCKING_STATUSES.length) {
+        await connection.rollback();
+        return res.status(500).json({
+          message: "No existen todos los estados de agenda requeridos",
+        });
+      }
+
+      const oldAppointment = await getAppointmentSnapshot(
+        connection,
+        appointmentId,
+        clinicId
+      );
+
+      if (!oldAppointment) {
+        await connection.rollback();
+        return res.status(404).json({
+          message: "Turno no encontrado",
+        });
+      }
+
+      const [existingRows] = await connection.query(
         `
         SELECT id
         FROM appointments
@@ -2184,19 +2421,20 @@ app.put(
       );
 
       if (!existingRows.length) {
+        await connection.rollback();
         return res.status(404).json({
           message: "Turno no encontrado",
         });
       }
 
       if (!is_overbook) {
-        const [overlaps] = await db.query(
+        const [overlaps] = await connection.query(
           `
           SELECT id
           FROM appointments
           WHERE clinic_id = ?
             AND doctor_id = ?
-            AND status_id = ?
+            AND status_id IN (${getSqlPlaceholders(blockingStatusIds)})
             AND id <> ?
             AND (
               start_datetime < ?
@@ -2204,17 +2442,25 @@ app.put(
             )
           LIMIT 1
           `,
-          [clinicId, doctor_id, scheduledStatusId, appointmentId, end_datetime, start_datetime]
+          [
+            clinicId,
+            doctor_id,
+            ...blockingStatusIds,
+            appointmentId,
+            end_datetime,
+            start_datetime,
+          ]
         );
 
         if (overlaps.length) {
+          await connection.rollback();
           return res.status(400).json({
             message: "Ya existe un turno en ese horario para el doctor",
           });
         }
       }
 
-      await db.query(
+      await connection.query(
         `
         UPDATE appointments
         SET
@@ -2244,14 +2490,108 @@ app.put(
         ]
       );
 
+      const newAppointment = await getAppointmentSnapshot(
+        connection,
+        appointmentId,
+        clinicId
+      );
+
+      await writeAuditLog(connection, {
+        clinicId,
+        userId,
+        module: "appointments",
+        action: "update",
+        recordId: appointmentId,
+        oldData: oldAppointment,
+        newData: newAppointment,
+        req,
+      });
+
+      await connection.commit();
+
       res.json({
         message: "Turno actualizado correctamente",
       });
     } catch (error) {
+      if (connection) await connection.rollback();
       console.error(error);
       res.status(500).json({
         message: "Error actualizando turno",
       });
+    } finally {
+      if (connection) connection.release();
+    }
+  }
+);
+
+app.delete(
+  "/appointments/:id",
+  authMiddleware,
+  roleMiddleware(["admin", "secretary"]),
+  async (req, res) => {
+    let connection;
+
+    try {
+      connection = await db.getConnection();
+      await connection.beginTransaction();
+
+      const clinicId = req.user.clinicId;
+      const userId = req.user.userId;
+      const appointmentId = req.params.id;
+
+      const oldAppointment = await getAppointmentSnapshot(
+        connection,
+        appointmentId,
+        clinicId
+      );
+
+      if (!oldAppointment) {
+        await connection.rollback();
+        return res.status(404).json({
+          message: "Turno no encontrado",
+        });
+      }
+
+      await writeAuditLog(connection, {
+        clinicId,
+        userId,
+        module: "appointments",
+        action: "delete",
+        recordId: appointmentId,
+        oldData: oldAppointment,
+        req,
+      });
+
+      await connection.query(
+        `
+        DELETE FROM appointments
+        WHERE id = ? AND clinic_id = ?
+        `,
+        [appointmentId, clinicId]
+      );
+
+      await connection.commit();
+
+      res.json({
+        message: "Turno eliminado correctamente",
+      });
+    } catch (error) {
+      if (connection) await connection.rollback();
+      console.error("ERROR DELETE /appointments/:id =>", error);
+
+      if (error.code === "ER_ROW_IS_REFERENCED_2") {
+        return res.status(409).json({
+          message:
+            "No se puede eliminar el turno porque tiene registros asociados",
+        });
+      }
+
+      res.status(500).json({
+        message: "Error eliminando turno",
+        error: error.message,
+      });
+    } finally {
+      if (connection) connection.release();
     }
   }
 );
@@ -2263,9 +2603,7 @@ app.patch(
   async (req, res) => {
     const { status } = req.body;
 
-    const allowedStatuses = ["scheduled", "cancelled", "completed", "no_show"];
-
-    if (!status || !allowedStatuses.includes(status)) {
+    if (!status || !APPOINTMENT_ALLOWED_STATUSES.includes(status)) {
       return res.status(400).json({
         message: "Estado inválido",
       });
@@ -2314,6 +2652,8 @@ app.patch(
         });
       }
 
+      const oldAppointment = await getAppointmentSnapshot(db, appointmentId, clinicId);
+
       await db.query(
         `
         UPDATE appointments
@@ -2333,6 +2673,19 @@ app.patch(
           clinicId,
         ]
       );
+
+      const newAppointment = await getAppointmentSnapshot(db, appointmentId, clinicId);
+
+      await writeAuditLog(db, {
+        clinicId,
+        userId,
+        module: "appointments",
+        action: "update",
+        recordId: appointmentId,
+        oldData: oldAppointment,
+        newData: newAppointment,
+        req,
+      });
 
       res.json({
         message: "Estado del turno actualizado correctamente",
@@ -3473,7 +3826,7 @@ app.get(
 app.post(
   "/doctor-availability",
   authMiddleware,
-  roleMiddleware(["admin"]),
+  roleMiddleware(["admin", "secretary"]),
   async (req, res) => {
     const {
       doctor_id,
@@ -3673,7 +4026,7 @@ app.post(
 app.put(
   "/doctor-availability/:id",
   authMiddleware,
-  roleMiddleware(["admin"]),
+  roleMiddleware(["admin", "secretary"]),
   async (req, res) => {
     const availabilityId = req.params.id;
     const {
@@ -3900,7 +4253,7 @@ app.put(
 app.patch(
   "/doctor-availability/:id/status",
   authMiddleware,
-  roleMiddleware(["admin"]),
+  roleMiddleware(["admin", "secretary"]),
   async (req, res) => {
     const { active } = req.body;
     const availabilityId = req.params.id;
@@ -4030,6 +4383,49 @@ app.patch(
   }
 );
 
+app.delete(
+  "/doctor-availability/:id",
+  authMiddleware,
+  roleMiddleware(["admin", "secretary"]),
+  async (req, res) => {
+    try {
+      const clinicId = req.user.clinicId;
+      const availabilityId = Number(req.params.id);
+
+      if (!Number.isInteger(availabilityId) || availabilityId <= 0) {
+        return res.status(400).json({
+          message: "ID de disponibilidad inválido",
+        });
+      }
+
+      const [result] = await db.query(
+        `
+        DELETE FROM doctor_availability
+        WHERE id = ?
+          AND clinic_id = ?
+        `,
+        [availabilityId, clinicId]
+      );
+
+      if (!result.affectedRows) {
+        return res.status(404).json({
+          message: "Disponibilidad no encontrada",
+        });
+      }
+
+      res.json({
+        message: "Disponibilidad eliminada correctamente",
+      });
+    } catch (error) {
+      console.error("Error DELETE /doctor-availability/:id =>", error);
+      res.status(500).json({
+        message: "Error eliminando disponibilidad",
+        error: error.message,
+      });
+    }
+  }
+);
+
 
 // lugares disponibles
 
@@ -4141,7 +4537,9 @@ app.get(
         return res.json([]);
       }
 
-      const scheduledStatusId = await getShiftStatusIdByName("scheduled");
+      const blockingStatusIds = await getShiftStatusIdsByNames(
+        APPOINTMENT_BLOCKING_STATUSES
+      );
 
       let appointmentsSql = `
         SELECT
@@ -4153,7 +4551,7 @@ app.get(
         FROM appointments
         WHERE clinic_id = ?
           AND DATE(start_datetime) = ?
-          AND status_id = ?
+          AND status_id IN (${getSqlPlaceholders(blockingStatusIds)})
           AND (
             doctor_id = ?
             ${consultoryId ? "OR consultory_id = ?" : ""}
@@ -4161,8 +4559,8 @@ app.get(
       `;
 
       const appointmentsParams = consultoryId
-        ? [clinicId, date, scheduledStatusId, doctorId, consultoryId]
-        : [clinicId, date, scheduledStatusId, doctorId];
+        ? [clinicId, date, ...blockingStatusIds, doctorId, consultoryId]
+        : [clinicId, date, ...blockingStatusIds, doctorId];
 
       if (excludeAppointmentId) {
         appointmentsSql += ` AND id <> ?`;
@@ -4482,5 +4880,5 @@ app.put(
 
 
 app.listen(PORT, () => {
-  console.log(`Backend running en http://localhost:${PORT}`);
+  console.log(`Backend running on port ${PORT} (${NODE_ENV})`);
 });

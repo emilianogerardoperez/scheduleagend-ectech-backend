@@ -1,7 +1,11 @@
 const jwt = require("jsonwebtoken");
 require("dotenv").config();
 
-const JWT_SECRET = process.env.JWT_SECRET || "supersecretkey";
+const JWT_SECRET = process.env.JWT_SECRET;
+
+if (process.env.NODE_ENV === "production" && !JWT_SECRET) {
+  throw new Error("JWT_SECRET es obligatorio en producción");
+}
 
 function authMiddleware(req, res, next) {
   const authHeader = req.headers.authorization;
