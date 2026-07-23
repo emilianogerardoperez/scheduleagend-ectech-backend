@@ -15,6 +15,7 @@ const app = express();
 
 const APPOINTMENT_ALLOWED_STATUSES = [
   "scheduled",
+  "confirmed",
   "waiting",
   "cancelled",
   "completed",
@@ -2088,12 +2089,15 @@ app.get(
           a.created_at,
           p.first_name,
           p.last_name,
+          p.phone AS patient_phone,
+          sw.name AS social_work_name,
           CONCAT(p.first_name, ' ', p.last_name) AS patient_name,
           u.name AS doctor_name,
           creator.name AS created_by_name,
           c.name AS consultory_name
         FROM appointments a
         INNER JOIN patients p ON p.id = a.patient_id
+        LEFT JOIN social_works sw ON sw.id = p.social_work_id
         INNER JOIN users u ON u.id = a.doctor_id
         LEFT JOIN users creator ON creator.id = a.created_by
         INNER JOIN shift_status ss ON ss.id = a.status_id
