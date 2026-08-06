@@ -10,6 +10,9 @@ const uploadClinicAssets = require("./middlewares/uploadClinicAssets");
 const db = require("./config/db");
 const authMiddleware = require("./middlewares/authMiddleware");
 const roleMiddleware = require("./middlewares/roleMiddleware");
+const {
+  startAppointmentReminderProcessor,
+} = require("./processors/appointmentReminderProcessor");
 
 const app = express();
 
@@ -628,6 +631,14 @@ app.get(
   }
 );
 
+const DOCTOR_CONTRACT_TYPES = [
+  "none",
+  "location_contract",
+  "employment_relationship",
+  "service_contract",
+  "other",
+];
+
 // Endpoints de Users //
 
 app.get(
@@ -650,6 +661,7 @@ app.get(
           u.name,
           u.email,
           u.phone,
+          u.contract_type,
           u.active,
           r.name AS role
         FROM users u
@@ -674,12 +686,20 @@ app.post(
   authMiddleware,
   roleMiddleware(["admin"]),
   async (req, res) => {
-    const { name, email, password, role, phone } = req.body;
+    const { name, email, password, role, phone, contract_type } = req.body;
 
     if (!name || !email || !password || !role) {
       return res.status(400).json({
         message: "Faltan campos obligatorios",
       });
+    }
+
+    if (
+      role === "doctor" &&
+      contract_type &&
+      !DOCTOR_CONTRACT_TYPES.includes(contract_type)
+    ) {
+      return res.status(400).json({ message: "Tipo de contrato inválido" });
     }
 
     try {
@@ -709,11 +729,20 @@ app.post(
           password,
           role_id,
           phone,
+          contract_type,
           active
         )
-        VALUES (?, ?, ?, ?, ?, ?, 1)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1)
         `,
-        [clinicId, name, email, hashedPassword, roleId, phone || null]
+        [
+          clinicId,
+          name,
+          email,
+          hashedPassword,
+          roleId,
+          phone || null,
+          role === "doctor" ? contract_type || "none" : null,
+        ]
       );
 
       res.status(201).json({
@@ -772,6 +801,7 @@ app.get(
           u.name,
           u.email,
           u.phone,
+          u.contract_type,
           u.active,
           r.name AS role
         FROM users u
@@ -803,12 +833,20 @@ app.put(
   authMiddleware,
   roleMiddleware(["admin"]),
   async (req, res) => {
-    const { name, email, password, role, phone, active } = req.body;
+    const { name, email, password, role, phone, contract_type, active } = req.body;
 
     if (!name || !email || !role) {
       return res.status(400).json({
         message: "Faltan campos obligatorios",
       });
+    }
+
+    if (
+      role === "doctor" &&
+      contract_type &&
+      !DOCTOR_CONTRACT_TYPES.includes(contract_type)
+    ) {
+      return res.status(400).json({ message: "Tipo de contrato inválido" });
     }
 
     try {
@@ -873,6 +911,7 @@ app.put(
             password = ?,
             role_id = ?,
             phone = ?,
+            contract_type = ?,
             active = ?
           WHERE id = ? AND clinic_id = ?
           `,
@@ -882,6 +921,7 @@ app.put(
             hashedPassword,
             roleId,
             phone || null,
+            role === "doctor" ? contract_type || "none" : null,
             active ? 1 : 0,
             userId,
             clinicId,
@@ -896,6 +936,7 @@ app.put(
             email = ?,
             role_id = ?,
             phone = ?,
+            contract_type = ?,
             active = ?
           WHERE id = ? AND clinic_id = ?
           `,
@@ -904,6 +945,7 @@ app.put(
             email,
             roleId,
             phone || null,
+            role === "doctor" ? contract_type || "none" : null,
             active ? 1 : 0,
             userId,
             clinicId,
@@ -944,6 +986,8 @@ app.get(
     p.birth_date,
     p.gender,
     p.phone,
+    p.landline_phone,
+    p.is_center_affiliate,
     p.email,
     p.city,
     p.province,
@@ -992,6 +1036,8 @@ app.get(
     p.birth_date,
     p.gender,
     p.phone,
+    p.landline_phone,
+    p.is_center_affiliate,
     p.email,
     p.address,
     p.city,
@@ -1044,6 +1090,8 @@ app.post(
   birth_date,
   gender,
   phone,
+  landline_phone,
+  is_center_affiliate,
   email,
   address,
   city,
@@ -1093,6 +1141,8 @@ app.post(
     birth_date,
     gender,
     phone,
+    landline_phone,
+    is_center_affiliate,
     email,
     address,
     city,
@@ -1105,7 +1155,7 @@ app.post(
     notes,
     active
   )
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
   `,
   [
     clinicId,
@@ -1115,6 +1165,8 @@ app.post(
     birth_date || null,
     gender || null,
     phone || null,
+    landline_phone || null,
+    is_center_affiliate ? 1 : 0,
     email || null,
     address || null,
     city || null,
@@ -1153,6 +1205,8 @@ app.put(
   birth_date,
   gender,
   phone,
+  landline_phone,
+  is_center_affiliate,
   email,
   address,
   city,
@@ -1220,6 +1274,8 @@ app.put(
     birth_date = ?,
     gender = ?,
     phone = ?,
+    landline_phone = ?,
+    is_center_affiliate = ?,
     email = ?,
     address = ?,
     city = ?,
@@ -1240,6 +1296,8 @@ app.put(
     birth_date || null,
     gender || null,
     phone || null,
+    landline_phone || null,
+    is_center_affiliate ? 1 : 0,
     email || null,
     address || null,
     city || null,
@@ -4883,6 +4941,246 @@ app.put(
 
 
 
+const CASH_PAYMENT_METHODS = [
+  "cash",
+  "debit_card",
+  "credit_card",
+  "bank_transfer",
+  "other",
+];
+
+function isValidDateOnly(value) {
+  return /^\d{4}-\d{2}-\d{2}$/.test(String(value || ""));
+}
+
+app.get(
+  "/cash-register",
+  authMiddleware,
+  roleMiddleware(["secretary"]),
+  async (req, res) => {
+    const date = req.query.date;
+
+    if (!isValidDateOnly(date)) {
+      return res.status(400).json({ message: "La fecha debe tener formato YYYY-MM-DD" });
+    }
+
+    try {
+      const clinicId = req.user.clinicId;
+      const [rows] = await db.query(
+        `
+        SELECT
+          a.id AS appointment_id,
+          a.start_datetime,
+          a.reason,
+          ss.name AS appointment_status,
+          a.doctor_id,
+          u.name AS doctor_name,
+          a.patient_id,
+          p.first_name,
+          p.last_name,
+          CONCAT(p.first_name, ' ', p.last_name) AS patient_name,
+          cm.id AS movement_id,
+          cm.payment_method,
+          cm.amount,
+          cm.notes,
+          cs.center_percentage,
+          cs.doctor_percentage,
+          cs.closed_at
+        FROM appointments a
+        INNER JOIN users u ON u.id = a.doctor_id
+        INNER JOIN patients p ON p.id = a.patient_id
+        INNER JOIN shift_status ss ON ss.id = a.status_id
+        LEFT JOIN cash_movements cm
+          ON cm.appointment_id = a.id AND cm.clinic_id = a.clinic_id
+        LEFT JOIN cash_settlements cs
+          ON cs.clinic_id = a.clinic_id
+          AND cs.doctor_id = a.doctor_id
+          AND cs.settlement_date = DATE(a.start_datetime)
+        WHERE a.clinic_id = ?
+          AND DATE(a.start_datetime) = ?
+          AND ss.name <> 'cancelled'
+        ORDER BY u.name ASC, a.start_datetime ASC
+        `,
+        [clinicId, date]
+      );
+
+      res.json(rows);
+    } catch (error) {
+      console.error("ERROR GET /cash-register =>", error);
+      res.status(500).json({ message: "Error obteniendo la caja diaria", error: error.message });
+    }
+  }
+);
+
+app.put(
+  "/cash-register/appointments/:appointmentId",
+  authMiddleware,
+  roleMiddleware(["secretary"]),
+  async (req, res) => {
+    const appointmentId = Number(req.params.appointmentId);
+    const { payment_method, amount, notes } = req.body;
+    const numericAmount = Number(amount);
+
+    if (!Number.isInteger(appointmentId) || appointmentId <= 0) {
+      return res.status(400).json({ message: "Turno inválido" });
+    }
+    if (!CASH_PAYMENT_METHODS.includes(payment_method)) {
+      return res.status(400).json({ message: "Forma de pago inválida" });
+    }
+    if (!Number.isFinite(numericAmount) || numericAmount < 0) {
+      return res.status(400).json({ message: "El importe debe ser un número mayor o igual a cero" });
+    }
+
+    try {
+      const clinicId = req.user.clinicId;
+      const userId = req.user.userId;
+      const [appointments] = await db.query(
+        `SELECT id, patient_id, doctor_id, DATE(start_datetime) AS movement_date
+         FROM appointments WHERE id = ? AND clinic_id = ? LIMIT 1`,
+        [appointmentId, clinicId]
+      );
+
+      if (!appointments.length) {
+        return res.status(404).json({ message: "Turno no encontrado" });
+      }
+
+      const appointment = appointments[0];
+      const [settlementRows] = await db.query(
+        `SELECT center_percentage, doctor_percentage
+         FROM cash_settlements
+         WHERE clinic_id = ? AND doctor_id = ? AND settlement_date = ? LIMIT 1`,
+        [clinicId, appointment.doctor_id, appointment.movement_date]
+      );
+      const centerPercentage = Number(settlementRows[0]?.center_percentage ?? 30);
+      const doctorPercentage = 100 - centerPercentage;
+      const centerAmount = Math.round(numericAmount * centerPercentage) / 100;
+      const doctorAmount = Math.round((numericAmount - centerAmount) * 100) / 100;
+      await db.query(
+        `
+        INSERT INTO cash_movements (
+          clinic_id, appointment_id, doctor_id, patient_id, movement_date,
+          payment_method, amount, center_percentage, doctor_percentage,
+          center_amount, doctor_amount, notes, created_by, updated_by
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+          doctor_id = VALUES(doctor_id),
+          patient_id = VALUES(patient_id),
+          movement_date = VALUES(movement_date),
+          payment_method = VALUES(payment_method),
+          amount = VALUES(amount),
+          center_percentage = VALUES(center_percentage),
+          doctor_percentage = VALUES(doctor_percentage),
+          center_amount = VALUES(center_amount),
+          doctor_amount = VALUES(doctor_amount),
+          notes = VALUES(notes),
+          updated_by = VALUES(updated_by)
+        `,
+        [
+          clinicId,
+          appointmentId,
+          appointment.doctor_id,
+          appointment.patient_id,
+          appointment.movement_date,
+          payment_method,
+          numericAmount.toFixed(2),
+          centerPercentage,
+          doctorPercentage,
+          centerAmount,
+          doctorAmount,
+          notes?.trim() || null,
+          userId,
+          userId,
+        ]
+      );
+
+      res.json({ message: "Movimiento guardado correctamente" });
+    } catch (error) {
+      console.error("ERROR PUT /cash-register/appointments/:appointmentId =>", error);
+      res.status(500).json({ message: "Error guardando el movimiento", error: error.message });
+    }
+  }
+);
+
+app.put(
+  "/cash-register/settlements/:doctorId",
+  authMiddleware,
+  roleMiddleware(["secretary"]),
+  async (req, res) => {
+    const doctorId = Number(req.params.doctorId);
+    const { date, center_percentage, doctor_percentage } = req.body;
+    const centerPercentage = Number(center_percentage);
+    const doctorPercentage = Number(doctor_percentage);
+
+    if (!Number.isInteger(doctorId) || doctorId <= 0 || !isValidDateOnly(date)) {
+      return res.status(400).json({ message: "Médico o fecha inválidos" });
+    }
+    if (
+      !Number.isFinite(centerPercentage) ||
+      !Number.isFinite(doctorPercentage) ||
+      centerPercentage < 0 ||
+      doctorPercentage < 0 ||
+      Math.abs(centerPercentage + doctorPercentage - 100) > 0.001
+    ) {
+      return res.status(400).json({ message: "Los porcentajes deben ser positivos y sumar 100" });
+    }
+
+    try {
+      const clinicId = req.user.clinicId;
+      const userId = req.user.userId;
+      const [doctors] = await db.query(
+        `SELECT u.id FROM users u
+         INNER JOIN roles r ON r.id = u.role_id
+         WHERE u.id = ? AND u.clinic_id = ? AND r.name = 'doctor' LIMIT 1`,
+        [doctorId, clinicId]
+      );
+
+      if (!doctors.length) {
+        return res.status(404).json({ message: "Médico no encontrado" });
+      }
+
+      await db.query(
+        `
+        INSERT INTO cash_settlements (
+          clinic_id, doctor_id, settlement_date,
+          center_percentage, doctor_percentage, closed_by
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE
+          center_percentage = VALUES(center_percentage),
+          doctor_percentage = VALUES(doctor_percentage),
+          closed_by = VALUES(closed_by),
+          closed_at = NOW()
+        `,
+        [clinicId, doctorId, date, centerPercentage, doctorPercentage, userId]
+      );
+
+      await db.query(
+        `UPDATE cash_movements
+         SET center_percentage = ?, doctor_percentage = ?,
+             center_amount = ROUND(amount * ? / 100, 2),
+             doctor_amount = ROUND(amount * ? / 100, 2),
+             updated_by = ?
+         WHERE clinic_id = ? AND doctor_id = ? AND movement_date = ?`,
+        [
+          centerPercentage,
+          doctorPercentage,
+          centerPercentage,
+          doctorPercentage,
+          userId,
+          clinicId,
+          doctorId,
+          date,
+        ]
+      );
+
+      res.json({ message: "Cierre guardado correctamente" });
+    } catch (error) {
+      console.error("ERROR PUT /cash-register/settlements/:doctorId =>", error);
+      res.status(500).json({ message: "Error guardando el cierre", error: error.message });
+    }
+  }
+);
+
 app.listen(PORT, () => {
   console.log(`Backend running on port ${PORT} (${NODE_ENV})`);
+  startAppointmentReminderProcessor();
 });
