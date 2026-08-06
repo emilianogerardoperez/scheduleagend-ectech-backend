@@ -10,6 +10,7 @@ const uploadClinicAssets = require("./middlewares/uploadClinicAssets");
 const db = require("./config/db");
 const authMiddleware = require("./middlewares/authMiddleware");
 const roleMiddleware = require("./middlewares/roleMiddleware");
+const { createClinicBackup } = require("./services/systemBackupService");
 const {
   startAppointmentReminderProcessor,
 } = require("./processors/appointmentReminderProcessor");
@@ -81,6 +82,53 @@ app.get("/health", async (req, res) => {
   }
 });
 
+app.post(
+  "/system/backup",
+  authMiddleware,
+  roleMiddleware(["admin"]),
+  async (req, res) => {
+    try {
+      const clinicId = req.user.clinicId;
+      const userId = req.user.userId;
+      const { buffer, generatedAt } = await createClinicBackup(db, {
+        clinicId,
+        requestedBy: userId,
+      });
+      const timestamp = generatedAt.replace(/[:.]/g, "-");
+      const filename = `ectech-backup-clinic-${clinicId}-${timestamp}.json`;
+
+      await writeAuditLog(db, {
+        clinicId,
+        userId,
+        module: "system",
+        action: "create",
+        recordId: clinicId,
+        newData: {
+          event: "system_backup",
+          filename,
+          size: buffer.length,
+        },
+        req,
+      });
+
+      res.set({
+        "Content-Type": "application/octet-stream",
+        "Content-Disposition": `attachment; filename="${filename}"`,
+        "Content-Length": String(buffer.length),
+        "Cache-Control": "no-store, private",
+        Pragma: "no-cache",
+        "X-Content-Type-Options": "nosniff",
+      });
+      return res.send(buffer);
+    } catch (error) {
+      console.error("ERROR POST /system/backup =>", error);
+      return res.status(500).json({
+        message: "No se pudo generar el respaldo del sistema",
+      });
+    }
+  }
+);
+
 async function getShiftStatusIdByName(name) {
   const [rows] = await db.query(
     "SELECT id FROM shift_status WHERE name = ? LIMIT 1",
@@ -110,6 +158,52 @@ async function getShiftStatusIdsByNames(names) {
   }
 
   return names.map((name) => idsByName.get(name));
+}
+
+async function getBlockingAppointments(
+  executor,
+  {
+    clinicId,
+    doctorId,
+    startDatetime,
+    endDatetime,
+    excludeAppointmentId = null,
+    lock = false,
+  }
+) {
+  const blockingStatusIds = await getShiftStatusIdsByNames(
+    APPOINTMENT_BLOCKING_STATUSES
+  );
+  let sql = `
+    SELECT
+      a.id, a.patient_id, a.doctor_id, a.consultory_id,
+      a.start_datetime, a.end_datetime, a.created_at,
+      ss.name AS status,
+      CONCAT(p.first_name, ' ', p.last_name) AS patient_name
+    FROM appointments a
+    INNER JOIN shift_status ss ON ss.id = a.status_id
+    INNER JOIN patients p ON p.id = a.patient_id
+    WHERE a.clinic_id = ?
+      AND a.doctor_id = ?
+      AND a.status_id IN (${getSqlPlaceholders(blockingStatusIds)})
+      AND a.start_datetime < ?
+      AND a.end_datetime > ?`;
+  const params = [
+    clinicId,
+    doctorId,
+    ...blockingStatusIds,
+    endDatetime,
+    startDatetime,
+  ];
+
+  if (excludeAppointmentId) {
+    sql += " AND a.id <> ?";
+    params.push(excludeAppointmentId);
+  }
+
+  sql += ` ORDER BY a.start_datetime ASC${lock ? " FOR UPDATE" : ""}`;
+  const [rows] = await executor.query(sql, params);
+  return rows;
 }
 
 function getSqlPlaceholders(values) {
@@ -2221,6 +2315,58 @@ app.get(
   }
 );
 
+app.get(
+  "/system/appointment-diagnostics",
+  authMiddleware,
+  roleMiddleware(["admin"]),
+  async (req, res) => {
+    const { doctor_id, start_datetime, end_datetime } = req.query;
+    const doctorId = Number(doctor_id);
+
+    if (
+      !Number.isInteger(doctorId) ||
+      doctorId <= 0 ||
+      !start_datetime ||
+      !end_datetime ||
+      Number.isNaN(Date.parse(start_datetime)) ||
+      Number.isNaN(Date.parse(end_datetime)) ||
+      new Date(start_datetime) >= new Date(end_datetime)
+    ) {
+      return res.status(400).json({
+        message: "doctor_id, start_datetime y end_datetime son obligatorios y deben ser válidos",
+      });
+    }
+
+    try {
+      const clinicId = req.user.clinicId;
+      const conflicts = await getBlockingAppointments(db, {
+        clinicId,
+        doctorId,
+        startDatetime: start_datetime,
+        endDatetime: end_datetime,
+      });
+
+      return res.json({
+        available: conflicts.length === 0,
+        requestedSlot: {
+          doctor_id: doctorId,
+          start_datetime,
+          end_datetime,
+        },
+        conflicts,
+        recommendation: conflicts.length
+          ? "Revisá el turno bloqueante y cancelalo o reprogramalo sólo si corresponde."
+          : "El horario no tiene turnos bloqueantes en este momento.",
+      });
+    } catch (error) {
+      console.error("ERROR GET /system/appointment-diagnostics =>", error);
+      return res.status(500).json({
+        message: "No se pudo diagnosticar la disponibilidad del turno",
+      });
+    }
+  }
+);
+
 app.post(
   "/appointments",
   authMiddleware,
@@ -2240,6 +2386,13 @@ app.post(
     if (!patient_id || !doctor_id || !start_datetime || !end_datetime) {
       return res.status(400).json({
         message: "Faltan campos obligatorios",
+      });
+    }
+
+    if (!isValidAppointmentRange(start_datetime, end_datetime)) {
+      return res.status(400).json({
+        message: "El inicio y el fin del turno deben ser válidos y pertenecer al mismo día",
+        code: "INVALID_APPOINTMENT_RANGE",
       });
     }
 
@@ -2304,6 +2457,7 @@ app.post(
         INNER JOIN roles r ON r.id = u.role_id
         WHERE u.id = ? AND u.clinic_id = ? AND u.active = 1 AND r.name = 'doctor'
         LIMIT 1
+        FOR UPDATE
         `,
         [doctor_id, clinicId]
       );
@@ -2316,32 +2470,38 @@ app.post(
       }
 
       if (!is_overbook) {
-        const [overlaps] = await connection.query(
-          `
-          SELECT id
-          FROM appointments
-          WHERE clinic_id = ?
-            AND doctor_id = ?
-            AND status_id IN (${getSqlPlaceholders(blockingStatusIds)})
-            AND (
-              start_datetime < ?
-              AND end_datetime > ?
-            )
-          LIMIT 1
-          `,
-          [
-            clinicId,
-            doctor_id,
-            ...blockingStatusIds,
-            end_datetime,
-            start_datetime,
-          ]
-        );
+        const overlaps = await getBlockingAppointments(connection, {
+          clinicId,
+          doctorId: doctor_id,
+          startDatetime: start_datetime,
+          endDatetime: end_datetime,
+          lock: true,
+        });
 
         if (overlaps.length) {
+          const recoveredAppointment = overlaps.find(
+            (appointment) =>
+              Number(appointment.patient_id) === Number(patient_id) &&
+              new Date(appointment.start_datetime).getTime() ===
+                new Date(start_datetime).getTime() &&
+              new Date(appointment.end_datetime).getTime() ===
+                new Date(end_datetime).getTime()
+          );
+
           await connection.rollback();
-          return res.status(400).json({
-            message: "Ya existe un turno en ese horario para el doctor",
+
+          if (recoveredAppointment) {
+            return res.status(200).json({
+              message: "El turno ya había sido creado correctamente",
+              id: recoveredAppointment.id,
+              recovered: true,
+            });
+          }
+
+          return res.status(409).json({
+            message: "El horario dejó de estar disponible porque existe otro turno",
+            code: "APPOINTMENT_SLOT_CONFLICT",
+            conflict: overlaps[0],
           });
         }
       }
@@ -2410,6 +2570,7 @@ app.post(
     } finally {
       if (connection) connection.release();
     }
+
   }
 );
 
@@ -2432,6 +2593,13 @@ app.put(
     if (!patient_id || !doctor_id || !start_datetime || !end_datetime) {
       return res.status(400).json({
         message: "Faltan campos obligatorios",
+      });
+    }
+
+    if (!isValidAppointmentRange(start_datetime, end_datetime)) {
+      return res.status(400).json({
+        message: "El inicio y el fin del turno deben ser válidos y pertenecer al mismo día",
+        code: "INVALID_APPOINTMENT_RANGE",
       });
     }
 
@@ -4951,6 +5119,17 @@ const CASH_PAYMENT_METHODS = [
 
 function isValidDateOnly(value) {
   return /^\d{4}-\d{2}-\d{2}$/.test(String(value || ""));
+}
+
+function isValidAppointmentRange(startDatetime, endDatetime) {
+  const start = new Date(startDatetime);
+  const end = new Date(endDatetime);
+
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || end <= start) {
+    return false;
+  }
+
+  return String(startDatetime).slice(0, 10) === String(endDatetime).slice(0, 10);
 }
 
 app.get(
