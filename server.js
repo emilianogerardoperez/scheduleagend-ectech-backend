@@ -1,7 +1,10 @@
+const { normalizeDoctorObservation } = require("./services/doctorObservation");
+const { getBlockedSlots, hasBlockedSlot } = require("./services/doctorBlockedSlots");
 
 const express = require("express");
 const cors = require("cors");
 const helmet = require("helmet");
+const { rateLimit } = require("express-rate-limit");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 require("dotenv").config();
@@ -11,11 +14,19 @@ const db = require("./config/db");
 const authMiddleware = require("./middlewares/authMiddleware");
 const roleMiddleware = require("./middlewares/roleMiddleware");
 const { createClinicBackup } = require("./services/systemBackupService");
+const { runTechAssistant } = require("./services/techAssistantService");
 const {
   startAppointmentReminderProcessor,
 } = require("./processors/appointmentReminderProcessor");
 
 const app = express();
+const techAssistantLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000,
+  limit: 30,
+  standardHeaders: "draft-8",
+  legacyHeaders: false,
+  message: { message: "Se alcanzó el límite temporal de consultas a Tech" },
+});
 
 const APPOINTMENT_ALLOWED_STATUSES = [
   "scheduled",
@@ -81,6 +92,28 @@ app.get("/health", async (req, res) => {
     res.status(503).json({ status: "error", message: "DB no disponible" });
   }
 });
+
+app.post(
+  "/tech-assistant/chat",
+  techAssistantLimiter,
+  authMiddleware,
+  roleMiddleware(["admin", "secretary", "doctor"]),
+  async (req, res) => {
+    try {
+      const result = await runTechAssistant({
+        db, clinicId: req.user.clinicId, userId: req.user.userId, role: req.user.role,
+        authorization: req.headers.authorization, messages: req.body.messages,
+      });
+      return res.json(result);
+    } catch (error) {
+      console.error("ERROR POST /tech-assistant/chat =>", error);
+      if (error.code === "TECH_AI_NOT_CONFIGURED") {
+        return res.status(503).json({ code: error.code, message: error.message });
+      }
+      return res.status(502).json({ message: "Tech no pudo procesar la consulta en este momento" });
+    }
+  }
+);
 
 app.post(
   "/system/backup",
@@ -253,6 +286,7 @@ async function getAppointmentSnapshot(executor, appointmentId, clinicId) {
       doctor_id,
       consultory_id,
       start_datetime,
+      DATE_FORMAT(start_datetime, '%Y-%m-%d') AS appointment_date,
       end_datetime,
       status_id,
       is_overbook,
@@ -735,17 +769,61 @@ const DOCTOR_CONTRACT_TYPES = [
 
 // Endpoints de Users //
 
+
+async function userManagementAccess(req, res, next) {
+  if (req.user.role === "admin") return next();
+  const permittedRoles = ["doctor", "secretary"];
+  if (req.body?.role !== undefined && !permittedRoles.includes(req.body.role)) {
+    return res.status(403).json({ message: "Secretaría solo puede asignar los roles de médico o secretaría" });
+  }
+  if (req.params.id) {
+    try {
+      const [rows] = await db.query(
+        "SELECT r.name AS role FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = ? AND u.clinic_id = ?",
+        [req.params.id, req.user.clinicId]
+      );
+      if (!rows.length) return res.status(404).json({ message: "Usuario no encontrado" });
+      if (!permittedRoles.includes(rows[0].role)) return res.status(403).json({ message: "Secretaría no puede administrar este usuario" });
+    } catch (error) {
+      console.error("Error verificando permisos de usuarios:", error);
+      return res.status(500).json({ message: "No se pudieron verificar los permisos" });
+    }
+  }
+  next();
+}
+
+app.patch(
+  "/users/:id/status",
+  authMiddleware,
+  roleMiddleware(["admin", "secretary"]),
+  userManagementAccess,
+  async (req, res) => {
+    const userId = Number(req.params.id);
+    const { active } = req.body;
+    if (!Number.isSafeInteger(userId) || userId <= 0 || typeof active !== "boolean") {
+      return res.status(400).json({ message: "Usuario o estado inválido" });
+    }
+    try {
+      const [result] = await db.query(
+        "UPDATE users SET active = ? WHERE id = ? AND clinic_id = ?",
+        [active ? 1 : 0, userId, req.user.clinicId]
+      );
+      if (!result.affectedRows) return res.status(404).json({ message: "Usuario no encontrado" });
+      res.json({ message: active ? "Usuario activado" : "Usuario desactivado" });
+    } catch (error) {
+      console.error("Error actualizando estado de usuario:", error);
+      res.status(500).json({ message: "No se pudo actualizar el estado del usuario" });
+    }
+  }
+);
+
 app.get(
   "/users",
   authMiddleware,
-  roleMiddleware(["admin"]),
+  roleMiddleware(["admin", "secretary"]),
+  userManagementAccess,
   async (req, res) => {
-    let connection;
-
     try {
-      connection = await db.getConnection();
-      await connection.beginTransaction();
-
       const clinicId = req.user.clinicId;
 
       const [users] = await db.query(
@@ -756,14 +834,16 @@ app.get(
           u.email,
           u.phone,
           u.contract_type,
+          u.observation_title,
+          u.observation_text,
           u.active,
           r.name AS role
         FROM users u
         INNER JOIN roles r ON r.id = u.role_id
-        WHERE u.clinic_id = ?
+        WHERE u.clinic_id = ? AND (? = 'admin' OR r.name IN ('doctor', 'secretary'))
         ORDER BY u.created_at DESC
         `,
-        [clinicId]
+        [clinicId, req.user.role]
       );
 
       res.json(users);
@@ -778,14 +858,22 @@ app.get(
 app.post(
   "/users",
   authMiddleware,
-  roleMiddleware(["admin"]),
+  roleMiddleware(["admin", "secretary"]),
+  userManagementAccess,
   async (req, res) => {
-    const { name, email, password, role, phone, contract_type } = req.body;
+    const { name, email, password, role, phone, contract_type, observation_title, observation_text } = req.body;
 
     if (!name || !email || !password || !role) {
       return res.status(400).json({
         message: "Faltan campos obligatorios",
       });
+    }
+
+    let observation;
+    try {
+      observation = normalizeDoctorObservation(role, observation_title, observation_text);
+    } catch (error) {
+      return res.status(400).json({ message: error.message });
     }
 
     if (
@@ -824,9 +912,11 @@ app.post(
           role_id,
           phone,
           contract_type,
+          observation_title,
+          observation_text,
           active
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
         `,
         [
           clinicId,
@@ -836,6 +926,8 @@ app.post(
           roleId,
           phone || null,
           role === "doctor" ? contract_type || "none" : null,
+          observation.title,
+          observation.text,
         ]
       );
 
@@ -855,7 +947,8 @@ app.post(
 app.delete(
   "/users/:id",
   authMiddleware,
-  roleMiddleware(["admin"]),
+  roleMiddleware(["admin", "secretary"]),
+  userManagementAccess,
   async (req, res) => {
     try {
       const clinicId = req.user.clinicId;
@@ -882,7 +975,8 @@ app.delete(
 app.get(
   "/users/:id",
   authMiddleware,
-  roleMiddleware(["admin"]),
+  roleMiddleware(["admin", "secretary"]),
+  userManagementAccess,
   async (req, res) => {
     try {
       const clinicId = req.user.clinicId;
@@ -896,6 +990,8 @@ app.get(
           u.email,
           u.phone,
           u.contract_type,
+          u.observation_title,
+          u.observation_text,
           u.active,
           r.name AS role
         FROM users u
@@ -925,14 +1021,22 @@ app.get(
 app.put(
   "/users/:id",
   authMiddleware,
-  roleMiddleware(["admin"]),
+  roleMiddleware(["admin", "secretary"]),
+  userManagementAccess,
   async (req, res) => {
-    const { name, email, password, role, phone, contract_type, active } = req.body;
+    const { name, email, password, role, phone, contract_type, active, observation_title, observation_text } = req.body;
 
     if (!name || !email || !role) {
       return res.status(400).json({
         message: "Faltan campos obligatorios",
       });
+    }
+
+    let observation;
+    try {
+      observation = normalizeDoctorObservation(role, observation_title, observation_text);
+    } catch (error) {
+      return res.status(400).json({ message: error.message });
     }
 
     if (
@@ -1006,6 +1110,8 @@ app.put(
             role_id = ?,
             phone = ?,
             contract_type = ?,
+            observation_title = ?,
+            observation_text = ?,
             active = ?
           WHERE id = ? AND clinic_id = ?
           `,
@@ -1016,6 +1122,8 @@ app.put(
             roleId,
             phone || null,
             role === "doctor" ? contract_type || "none" : null,
+          observation.title,
+          observation.text,
             active ? 1 : 0,
             userId,
             clinicId,
@@ -1031,6 +1139,8 @@ app.put(
             role_id = ?,
             phone = ?,
             contract_type = ?,
+            observation_title = ?,
+            observation_text = ?,
             active = ?
           WHERE id = ? AND clinic_id = ?
           `,
@@ -1040,6 +1150,8 @@ app.put(
             roleId,
             phone || null,
             role === "doctor" ? contract_type || "none" : null,
+          observation.title,
+          observation.text,
             active ? 1 : 0,
             userId,
             clinicId,
@@ -1176,6 +1288,7 @@ app.post(
   "/patients",
   authMiddleware,
   roleMiddleware(["admin", "secretary"]),
+  require("./middlewares/patientDniMiddleware"),
   async (req, res) => {
     const {
   first_name,
@@ -1291,6 +1404,7 @@ app.put(
   "/patients/:id",
   authMiddleware,
   roleMiddleware(["admin", "secretary"]),
+  require("./middlewares/patientDniMiddleware"),
   async (req, res) => {
     const {
   first_name,
@@ -2183,6 +2297,8 @@ app.get(
           u.name,
           u.email,
           u.phone,
+          u.observation_title,
+          u.observation_text,
           u.active
         FROM users u
         INNER JOIN roles r ON r.id = u.role_id
@@ -2405,6 +2521,23 @@ app.post(
       const clinicId = req.user.clinicId;
       const userId = req.user.userId;
 
+      // Serializa el cierre de agenda con la creación de turnos de la clínica.
+      await connection.query("SELECT id FROM clinics WHERE id = ? FOR UPDATE", [clinicId]);
+
+      const appointmentDate = String(start_datetime).slice(0, 10);
+      if (await hasBlockedSlot(connection, clinicId, doctor_id, start_datetime, end_datetime)) {
+        await connection.rollback();
+        return res.status(409).json({ message: "El doctor no atiende en este turno", code: "DOCTOR_BLOCKED_SLOT" });
+      }
+      if (await isNonWorkingDay(connection, clinicId, appointmentDate, doctor_id)) {
+        await connection.rollback();
+        return res.status(409).json({
+          message: "No se pueden crear turnos en un día marcado sin atención",
+          code: "NON_WORKING_DAY",
+          date: appointmentDate,
+        });
+      }
+
       const [statusRows] = await connection.query(
         "SELECT id FROM shift_status WHERE name = ? LIMIT 1",
         ["scheduled"]
@@ -2612,6 +2745,11 @@ app.put(
       const clinicId = req.user.clinicId;
       const userId = req.user.userId;
       const appointmentId = req.params.id;
+      await connection.query("SELECT id FROM clinics WHERE id = ? FOR UPDATE", [clinicId]);
+      if (await hasBlockedSlot(connection, clinicId, doctor_id, start_datetime, end_datetime)) {
+        await connection.rollback();
+        return res.status(409).json({ message: "El doctor no atiende en este turno", code: "DOCTOR_BLOCKED_SLOT" });
+      }
       const [blockingStatusRows] = await connection.query(
         `SELECT id, name FROM shift_status WHERE name IN (${getSqlPlaceholders(
           APPOINTMENT_BLOCKING_STATUSES
@@ -2637,6 +2775,24 @@ app.put(
         await connection.rollback();
         return res.status(404).json({
           message: "Turno no encontrado",
+        });
+      }
+
+      const appointmentDate = String(start_datetime).slice(0, 10);
+      const changesDoctorOrDate =
+        String(oldAppointment.doctor_id) !== String(doctor_id) ||
+        oldAppointment.appointment_date !== appointmentDate;
+
+      if (
+        changesDoctorOrDate &&
+        (await isNonWorkingDay(connection, clinicId, appointmentDate, doctor_id))
+      ) {
+        await connection.rollback();
+        return res.status(409).json({
+          message: "No se puede reprogramar el turno en un día sin atención para el profesional",
+          code: "NON_WORKING_DAY",
+          date: appointmentDate,
+          doctor_id,
         });
       }
 
@@ -2839,13 +2995,18 @@ app.patch(
       });
     }
 
+    let connection;
+    let committed = false;
     try {
+      connection = await db.getConnection();
+      await connection.beginTransaction();
       const clinicId = req.user.clinicId;
       const userId = req.user.userId;
       const role = req.user.role;
       const appointmentId = req.params.id;
+      await connection.query("SELECT id FROM clinics WHERE id = ? FOR UPDATE", [clinicId]);
 
-      const [statusRows] = await db.query(
+      const [statusRows] = await connection.query(
         "SELECT id FROM shift_status WHERE name = ? LIMIT 1",
         [status]
       );
@@ -2858,9 +3019,9 @@ app.patch(
 
       const statusId = statusRows[0].id;
 
-      const [appointmentRows] = await db.query(
+      const [appointmentRows] = await connection.query(
         `
-        SELECT id, doctor_id
+        SELECT id, doctor_id, start_datetime, end_datetime
         FROM appointments
         WHERE id = ? AND clinic_id = ?
         LIMIT 1
@@ -2882,9 +3043,14 @@ app.patch(
         });
       }
 
-      const oldAppointment = await getAppointmentSnapshot(db, appointmentId, clinicId);
+      if (!["cancelled", "no_show"].includes(status) &&
+          await hasBlockedSlot(connection, clinicId, appointment.doctor_id, appointment.start_datetime, appointment.end_datetime)) {
+        return res.status(409).json({ message: "El doctor no atiende en este turno", code: "DOCTOR_BLOCKED_SLOT" });
+      }
 
-      await db.query(
+      const oldAppointment = await getAppointmentSnapshot(connection, appointmentId, clinicId);
+
+      await connection.query(
         `
         UPDATE appointments
         SET
@@ -2904,9 +3070,9 @@ app.patch(
         ]
       );
 
-      const newAppointment = await getAppointmentSnapshot(db, appointmentId, clinicId);
+      const newAppointment = await getAppointmentSnapshot(connection, appointmentId, clinicId);
 
-      await writeAuditLog(db, {
+      await writeAuditLog(connection, {
         clinicId,
         userId,
         module: "appointments",
@@ -2917,6 +3083,8 @@ app.patch(
         req,
       });
 
+      await connection.commit();
+      committed = true;
       res.json({
         message: "Estado del turno actualizado correctamente",
       });
@@ -2926,6 +3094,11 @@ app.patch(
         message: "Error actualizando estado del turno",
         error: error.message,
       });
+    } finally {
+      if (connection) {
+        try { if (!committed) await connection.rollback(); }
+        finally { connection.release(); }
+      }
     }
   }
 );
@@ -2955,11 +3128,12 @@ app.get(
 app.get(
   "/roles",
   authMiddleware,
-  roleMiddleware(["admin"]),
+  roleMiddleware(["admin", "secretary"]),
+  userManagementAccess,
   async (req, res) => {
     try {
       const [roles] = await db.query(
-        "SELECT id, name FROM roles ORDER BY name ASC"
+        "SELECT id, name FROM roles WHERE ? = 'admin' OR name IN ('doctor', 'secretary') ORDER BY name ASC", [req.user.role]
       );
       res.json(roles);
     } catch (error) {
@@ -4675,7 +4849,7 @@ app.get(
         return res.status(400).json({ message: "La fecha es obligatoria" });
       }
 
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+      if (!isValidDateOnly(date)) {
         return res.status(400).json({
           message: "La fecha debe tener formato YYYY-MM-DD",
         });
@@ -4701,6 +4875,10 @@ app.get(
         if (!Number.isInteger(doctorId) || doctorId <= 0) {
           return res.status(400).json({ message: "doctor_id inválido" });
         }
+      }
+
+      if (await isNonWorkingDay(db, clinicId, date, doctorId)) {
+        return res.json([]);
       }
 
       const consultoryId = consultory_id ? Number(consultory_id) : null;
@@ -4808,6 +4986,7 @@ app.get(
       }));
 
       const slots = [];
+      const blockedSlots = await getBlockedSlots(db, clinicId, date, doctorId);
 
       for (const availability of availabilities) {
         const startMinutes = timeToMinutes(String(availability.start_time).slice(0, 5));
@@ -4821,6 +5000,11 @@ app.get(
         ) {
           const slotStartMinutes = current;
           const slotEndMinutes = current + slotMinutes;
+
+          if (blockedSlots.some((block) =>
+            timeToMinutes(String(block.start_datetime).slice(11, 16)) < slotEndMinutes &&
+            timeToMinutes(String(block.end_datetime).slice(11, 16)) > slotStartMinutes
+          )) continue;
 
           const hasOverlap = existingAppointments.some((appointment) => {
             return (
@@ -5118,7 +5302,16 @@ const CASH_PAYMENT_METHODS = [
 ];
 
 function isValidDateOnly(value) {
-  return /^\d{4}-\d{2}-\d{2}$/.test(String(value || ""));
+  const normalized = String(value || "");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(normalized)) return false;
+
+  const [year, month, day] = normalized.split("-").map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  );
 }
 
 function isValidAppointmentRange(startDatetime, endDatetime) {
@@ -5131,6 +5324,247 @@ function isValidAppointmentRange(startDatetime, endDatetime) {
 
   return String(startDatetime).slice(0, 10) === String(endDatetime).slice(0, 10);
 }
+
+async function isNonWorkingDay(executor, clinicId, date, doctorId = null) {
+  const [rows] = await executor.query(
+    `SELECT id FROM non_working_days
+     WHERE clinic_id = ? AND non_working_date = ?
+       AND (doctor_id IS NULL OR doctor_id = ?) LIMIT 1`,
+    [clinicId, date, doctorId]
+  );
+
+  return rows.length > 0;
+}
+
+app.use("/doctor-blocked-slots", require("./routes/doctorBlockedSlots")({ db, writeAuditLog, isValidDateOnly }));
+
+app.get(
+  "/non-working-days",
+  authMiddleware,
+  roleMiddleware(["admin", "secretary", "doctor"]),
+  async (req, res) => {
+    const { date_from, date_to, doctor_id } = req.query;
+    const doctorId =
+      req.user.role === "doctor"
+        ? req.user.userId
+        : doctor_id
+          ? Number(doctor_id)
+          : null;
+
+    if ((date_from && !isValidDateOnly(date_from)) || (date_to && !isValidDateOnly(date_to))) {
+      return res.status(400).json({ message: "Las fechas deben tener formato YYYY-MM-DD" });
+    }
+
+    if (date_from && date_to && date_from > date_to) {
+      return res.status(400).json({ message: "date_from no puede ser posterior a date_to" });
+    }
+    if (doctorId && (!Number.isInteger(doctorId) || doctorId <= 0)) {
+      return res.status(400).json({ message: "doctor_id inválido" });
+    }
+
+    try {
+      const clinicId = req.user.clinicId;
+      let sql = `
+        SELECT nwd.id, nwd.non_working_date AS date, nwd.doctor_id,
+               doctor.name AS doctor_name, nwd.reason,
+               nwd.created_by, u.name AS created_by_name, nwd.created_at
+        FROM non_working_days nwd
+        LEFT JOIN users u ON u.id = nwd.created_by
+        LEFT JOIN users doctor ON doctor.id = nwd.doctor_id
+        WHERE nwd.clinic_id = ?
+      `;
+      const params = [clinicId];
+
+      if (date_from) {
+        sql += " AND nwd.non_working_date >= ?";
+        params.push(date_from);
+      }
+      if (date_to) {
+        sql += " AND nwd.non_working_date <= ?";
+        params.push(date_to);
+      }
+      if (doctorId) {
+        sql += " AND (nwd.doctor_id IS NULL OR nwd.doctor_id = ?)";
+        params.push(doctorId);
+      }
+      sql += " ORDER BY nwd.non_working_date ASC";
+
+      const [rows] = await db.query(sql, params);
+      return res.json(rows);
+    } catch (error) {
+      console.error("ERROR GET /non-working-days =>", error);
+      return res.status(500).json({ message: "Error obteniendo días sin atención" });
+    }
+  }
+);
+
+app.put(
+  "/non-working-days/:date",
+  authMiddleware,
+  roleMiddleware(["admin", "secretary"]),
+  async (req, res) => {
+    const date = req.params.date;
+    const reason = typeof req.body.reason === "string" ? req.body.reason.trim() : "";
+    const force = req.body.force === true;
+    const doctorId = req.body.doctor_id ? Number(req.body.doctor_id) : null;
+
+    if (!isValidDateOnly(date) || getWeekdayFromDateString(date) === null) {
+      return res.status(400).json({ message: "La fecha debe tener formato YYYY-MM-DD y ser válida" });
+    }
+    if (reason.length > 255) {
+      return res.status(400).json({ message: "El motivo no puede superar 255 caracteres" });
+    }
+    if (req.body.doctor_id && (!Number.isInteger(doctorId) || doctorId <= 0)) {
+      return res.status(400).json({ message: "doctor_id inválido" });
+    }
+
+    let connection;
+    try {
+      connection = await db.getConnection();
+      await connection.beginTransaction();
+      const clinicId = req.user.clinicId;
+      const userId = req.user.userId;
+
+      await connection.query("SELECT id FROM clinics WHERE id = ? FOR UPDATE", [clinicId]);
+
+      if (doctorId) {
+        const [doctorRows] = await connection.query(
+          `SELECT u.id FROM users u
+           INNER JOIN roles r ON r.id = u.role_id
+           WHERE u.id = ? AND u.clinic_id = ? AND r.name = 'doctor' LIMIT 1`,
+          [doctorId, clinicId]
+        );
+        if (!doctorRows.length) {
+          await connection.rollback();
+          return res.status(404).json({ message: "Doctor no encontrado" });
+        }
+      }
+
+      const [existingRows] = await connection.query(
+        `SELECT id, non_working_date AS date, doctor_id, reason, created_by, created_at
+         FROM non_working_days WHERE clinic_id = ? AND non_working_date = ?
+           AND scope_doctor_id = ? LIMIT 1`,
+        [clinicId, date, doctorId || 0]
+      );
+      if (existingRows.length) {
+        await connection.commit();
+        return res.json({
+          message: "El día ya estaba marcado sin atención",
+          ...existingRows[0],
+        });
+      }
+
+      const [appointmentRows] = await connection.query(
+        `SELECT COUNT(*) AS appointment_count
+         FROM appointments
+         WHERE clinic_id = ? AND DATE(start_datetime) = ?
+           AND (? IS NULL OR doctor_id = ?)`,
+        [clinicId, date, doctorId, doctorId]
+      );
+      const appointmentCount = Number(appointmentRows[0].appointment_count);
+
+      if (appointmentCount > 0 && !force) {
+        await connection.rollback();
+        return res.status(409).json({
+          message: "La fecha tiene turnos cargados. Confirmá el cierre para continuar.",
+          code: "NON_WORKING_DAY_HAS_APPOINTMENTS",
+          appointment_count: appointmentCount,
+        });
+      }
+
+      const [result] = await connection.query(
+        `INSERT INTO non_working_days (clinic_id, doctor_id, non_working_date, reason, created_by)
+         VALUES (?, ?, ?, ?, ?)
+         ON DUPLICATE KEY UPDATE reason = VALUES(reason), id = LAST_INSERT_ID(id)`,
+        [clinicId, doctorId, date, reason || null, userId]
+      );
+
+      const [rows] = await connection.query(
+        `SELECT id, non_working_date AS date, doctor_id, reason, created_by, created_at
+         FROM non_working_days WHERE clinic_id = ? AND non_working_date = ?
+           AND scope_doctor_id = ? LIMIT 1`,
+        [clinicId, date, doctorId || 0]
+      );
+
+      await writeAuditLog(connection, {
+        clinicId,
+        userId,
+        module: "non_working_days",
+        action: "create",
+        recordId: result.insertId || rows[0].id,
+        newData: rows[0],
+        req,
+      });
+      await connection.commit();
+
+      return res.status(result.affectedRows === 1 ? 201 : 200).json({
+        message: "Día marcado sin atención correctamente",
+        appointment_count: appointmentCount,
+        ...rows[0],
+      });
+    } catch (error) {
+      if (connection) await connection.rollback();
+      console.error("ERROR PUT /non-working-days/:date =>", error);
+      return res.status(500).json({ message: "Error marcando el día sin atención" });
+    } finally {
+      if (connection) connection.release();
+    }
+  }
+);
+
+app.delete(
+  "/non-working-days/:date",
+  authMiddleware,
+  roleMiddleware(["admin", "secretary"]),
+  async (req, res) => {
+    const date = req.params.date;
+    const doctorId = req.query.doctor_id ? Number(req.query.doctor_id) : null;
+    if (!isValidDateOnly(date) || getWeekdayFromDateString(date) === null) {
+      return res.status(400).json({ message: "La fecha debe tener formato YYYY-MM-DD y ser válida" });
+    }
+    if (req.query.doctor_id && (!Number.isInteger(doctorId) || doctorId <= 0)) {
+      return res.status(400).json({ message: "doctor_id inválido" });
+    }
+
+    let connection;
+    try {
+      connection = await db.getConnection();
+      await connection.beginTransaction();
+      const clinicId = req.user.clinicId;
+      const userId = req.user.userId;
+      const [rows] = await connection.query(
+        `SELECT id, non_working_date AS date, doctor_id, reason, created_by, created_at
+         FROM non_working_days WHERE clinic_id = ? AND non_working_date = ?
+           AND scope_doctor_id = ? LIMIT 1 FOR UPDATE`,
+        [clinicId, date, doctorId || 0]
+      );
+
+      if (!rows.length) {
+        await connection.rollback();
+        return res.status(404).json({ message: "El día ya estaba habilitado" });
+      }
+
+      await connection.query("DELETE FROM non_working_days WHERE id = ?", [rows[0].id]);
+      await writeAuditLog(connection, {
+        clinicId,
+        userId,
+        module: "non_working_days",
+        action: "delete",
+        recordId: rows[0].id,
+        oldData: rows[0],
+        req,
+      });
+      await connection.commit();
+      return res.json({ message: "Día habilitado nuevamente", date });
+    } catch (error) {
+      if (connection) await connection.rollback();
+      console.error("ERROR DELETE /non-working-days/:date =>", error);
+      return res.status(500).json({ message: "Error habilitando nuevamente el día" });
+    } finally {
+      if (connection) connection.release();
+    }
+  }
+);
 
 app.get(
   "/cash-register",
@@ -5358,6 +5792,14 @@ app.put(
     }
   }
 );
+
+app.use("/health-circuits", require("./routes/healthCircuits")({
+  db, isValidDateOnly, isNonWorkingDay,
+  blockingStatuses: APPOINTMENT_BLOCKING_STATUSES,
+  getAppointmentSnapshot, writeAuditLog,
+}));
+
+app.use("/module-access", require("./routes/moduleAccess")({ db, writeAuditLog }));
 
 app.listen(PORT, () => {
   console.log(`Backend running on port ${PORT} (${NODE_ENV})`);
